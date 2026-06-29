@@ -2,7 +2,10 @@ from sqlalchemy import create_engine, text, MetaData
 from sqlalchemy.orm import DeclarativeBase
 from app.config import settings
 
-engine = create_engine(settings.database_url, pool_pre_ping=True)
+engine = create_engine(
+    settings.database_url.replace("postgresql://", "postgresql+psycopg://"),
+    pool_pre_ping=True,
+)
 
 NAMING_CONVENTION = {
     "ix": "ix_%(column_0_label)s",
