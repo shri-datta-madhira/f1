@@ -117,3 +117,91 @@ def upsert_statuses(session: Session, statuses: Sequence[StatusIn]) -> int:
         index_elements=["id"],
         update_columns=["label"],
     )
+
+# ---------------------------------------------------------------------------
+# Event layer: grand_prix + sessions (foreign keys into the reference tables)
+# ---------------------------------------------------------------------------
+ 
+from collections.abc import Mapping  # noqa: E402
+ 
+from app.ingest.schemas import RaceIn  # noqa: E402
+from app.models.event import GrandPrix  # noqa: E402
+from app.models.event import Session as SessionModel  # noqa: E402  (avoid orm Session clash)
+ 
+ 
+class IngestError(RuntimeError):
+    """A precondition for ingestion was not met (e.g. missing reference data)."""
+ 
+ 
+def upsert_grand_prix(
+    session: Session,
+    races: Sequence[RaceIn],
+    circuit_map: Mapping[str, int],
+) -> int:
+    """Upsert one grand_prix row per race, resolving circuit slug -> id.
+ 
+    ``circuit_map`` is ``{circuits.ergast_ref: circuits.id}``, loaded once by
+    the caller. A slug missing from it means the reference layer has not been
+    run (or is stale) — we fail fast rather than insert a dangling FK.
+    """
+    rows = []
+    for race in races:
+        circuit_id = circuit_map.get(race.circuit_ref)
+        if circuit_id is None:
+            raise IngestError(
+                f"circuit {race.circuit_ref!r} not found in the database; "
+                "run reference ingestion first"
+            )
+        rows.append(
+            {
+                "season_year": race.season_year,
+                "round": race.round,
+                "circuit_id": circuit_id,
+                "name": race.name,
+                "race_date": race.race_date,
+                "race_time": race.race_time,
+            }
+        )
+    return _upsert(
+        session,
+        GrandPrix,
+        rows,
+        index_elements=["season_year", "round"],
+        update_columns=["circuit_id", "name", "race_date", "race_time"],
+    )
+ 
+ 
+def upsert_sessions(
+    session: Session,
+    races: Sequence[RaceIn],
+    grand_prix_id_map: Mapping[int, int],
+) -> int:
+    """Upsert every session for each race, resolving round -> grand_prix.id.
+ 
+    ``grand_prix_id_map`` is ``{round: grand_prix.id}`` for the season, read
+    back by the caller AFTER the grand_prix rows are written (their ids are
+    generated on insert). openf1_session_key is intentionally never written
+    here — it is populated later from OpenF1, so a re-ingest must not clobber
+    it (same protection as constructor branding).
+    """
+    rows = []
+    for race in races:
+        grand_prix_id = grand_prix_id_map.get(race.round)
+        if grand_prix_id is None:
+            raise IngestError(f"no grand_prix id for {race.season_year} round {race.round}")
+        for session_type, scheduled_start in race.session_specs():
+            rows.append(
+                {
+                    "grand_prix_id": grand_prix_id,
+                    "type": session_type,
+                    "scheduled_start": scheduled_start,
+                }
+            )
+    return _upsert(
+        session,
+        SessionModel,
+        rows,
+        index_elements=["grand_prix_id", "type"],
+        update_columns=["scheduled_start"],
+    )
+ 
