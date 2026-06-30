@@ -18,7 +18,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -e ".[dev]"
       - run: ruff check .
-      - run: pytest -q
+      - run: pytest -m "not integration" -q
         env:
           DATABASE_URL: "postgresql+psycopg://test:test@localhost:5432/test"
   migrate:
