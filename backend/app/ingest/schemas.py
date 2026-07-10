@@ -158,3 +158,212 @@ def parse_catalog(mrdata: dict[str, Any], model: type[T]) -> list[T]:
     table = mrdata.get(model.table_key) or {}
     records = table.get(model.record_key) or []
     return [model.model_validate(record) for record in records]
+
+# ---------------------------------------------------------------------------
+# Event layer: races.json -> grand_prix + its sessions
+# ---------------------------------------------------------------------------
+ 
+from datetime import datetime, time, timezone  # noqa: E402
+from typing import Annotated  # noqa: E402
+ 
+from pydantic import BeforeValidator  # noqa: E402
+ 
+from app.models.event import SessionType  # noqa: E402
+ 
+ 
+def _coerce_time(value: Any) -> Any:
+    """Jolpica times look like '15:00:00Z' (always UTC). Strip the trailing
+    Z and parse to a naive time; UTC is reapplied when we build the
+    timezone-aware scheduled_start.
+    """
+    if isinstance(value, str):
+        return time.fromisoformat(value.removesuffix("Z"))
+    return value
+ 
+ 
+_TimeField = Annotated[time | None, BeforeValidator(_coerce_time)]
+ 
+ 
+class _SessionTime(BaseModel):
+    """An embedded {date, time} object for one session in a weekend."""
+ 
+    model_config = _CONFIG
+    date: date
+    time: _TimeField = None
+ 
+ 
+# Jolpica key (as a parsed attribute) -> our SessionType. SecondPractice and
+# ThirdPractice appear only on normal weekends; on sprint weekends Jolpica
+# sends SprintQualifying (2024+) or SprintShootout (2023) in the renamed slot
+# instead. Only keys actually present produce a session, so the two formats
+# never collide.
+_OPTIONAL_SESSIONS: tuple[tuple[str, SessionType], ...] = (
+    ("first_practice", SessionType.FP1),
+    ("second_practice", SessionType.FP2),
+    ("third_practice", SessionType.FP3),
+    ("qualifying", SessionType.QUALIFYING),
+    ("sprint", SessionType.SPRINT),
+    ("sprint_qualifying", SessionType.SPRINT_QUALIFYING),
+    ("sprint_shootout", SessionType.SPRINT_QUALIFYING),
+)
+ 
+ 
+class RaceIn(_CatalogModel):
+    """``/{season}/races.json`` -> one ``grand_prix`` row plus its sessions.
+ 
+    The circuit slug is lifted out of the nested ``Circuit`` object so the
+    upsert can resolve it to a ``circuits.id``. Session start times are
+    parsed from the embedded schedule objects, which only recent seasons
+    carry; older races yield just the race itself.
+    """
+ 
+    table_key = "RaceTable"
+    record_key = "Races"
+ 
+    season_year: int = Field(alias="season")
+    round: int
+    name: str = Field(alias="raceName")
+    circuit_ref: str
+    race_date: date = Field(alias="date")
+    race_time: _TimeField = Field(default=None, alias="time")
+ 
+    first_practice: _SessionTime | None = Field(default=None, alias="FirstPractice")
+    second_practice: _SessionTime | None = Field(default=None, alias="SecondPractice")
+    third_practice: _SessionTime | None = Field(default=None, alias="ThirdPractice")
+    qualifying: _SessionTime | None = Field(default=None, alias="Qualifying")
+    sprint: _SessionTime | None = Field(default=None, alias="Sprint")
+    sprint_qualifying: _SessionTime | None = Field(default=None, alias="SprintQualifying")
+    sprint_shootout: _SessionTime | None = Field(default=None, alias="SprintShootout")
+ 
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_circuit_ref(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("Circuit"), dict):
+            data = {**data, "circuit_ref": data["Circuit"].get("circuitId")}
+        return data
+ 
+    def session_specs(self) -> list[tuple[SessionType, datetime | None]]:
+        """Every session this weekend as (type, scheduled_start in UTC).
+ 
+        The race always exists; practice/qualifying/sprint appear only when
+        Jolpica carries their schedule. scheduled_start is None when only a
+        date is known (no time) — the date remains on the grand_prix row.
+        """
+        specs: list[tuple[SessionType, datetime | None]] = [
+            (SessionType.RACE, self._as_utc(self.race_date, self.race_time))
+        ]
+        for attr, session_type in _OPTIONAL_SESSIONS:
+            embedded: _SessionTime | None = getattr(self, attr)
+            if embedded is not None:
+                specs.append((session_type, self._as_utc(embedded.date, embedded.time)))
+        return specs
+ 
+    @staticmethod
+    def _as_utc(day: date, clock: time | None) -> datetime | None:
+        if clock is None:
+            return None
+        return datetime.combine(day, clock, tzinfo=timezone.utc)
+ 
+ # ---------------------------------------------------------------------------
+# Results layer: race_results + quali_results
+# ---------------------------------------------------------------------------
+ 
+from decimal import Decimal  # noqa: E402
+ 
+ 
+def _empty_to_none(value: Any) -> Any:
+    return None if value == "" else value
+ 
+ 
+_OptStr = Annotated[str | None, BeforeValidator(_empty_to_none)]
+ 
+ 
+class RaceResultIn(BaseModel):
+    """One driver's classification in a race or sprint (same shape for both).
+ 
+    Driver/Constructor slugs and the FastestLap rank are lifted out of their
+    nested objects; the status is kept as the raw long-form string (e.g.
+    "Finished", "+1 Lap") and mapped to statuses.id during upsert.
+    """
+ 
+    model_config = _CONFIG
+    driver_ref: str
+    constructor_ref: str
+    status: str
+    position: int | None = None
+    points: Decimal = Decimal(0)
+    grid: int | None = None
+    laps_completed: int | None = Field(default=None, alias="laps")
+    fastest_lap_rank: int | None = None
+ 
+    @model_validator(mode="before")
+    @classmethod
+    def _lift(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if isinstance(data.get("Driver"), dict):
+            out["driver_ref"] = data["Driver"].get("driverId")
+        if isinstance(data.get("Constructor"), dict):
+            out["constructor_ref"] = data["Constructor"].get("constructorId")
+        if isinstance(data.get("FastestLap"), dict):
+            out["fastest_lap_rank"] = data["FastestLap"].get("rank")
+        return out
+ 
+ 
+class QualiResultIn(BaseModel):
+    """One driver's qualifying classification with Q1/Q2/Q3 lap-time strings.
+ 
+    Q2/Q3 are absent for drivers eliminated earlier; absent or empty becomes
+    None. Times are stored as the raw "m:ss.sss" strings (1NF, three columns).
+    """
+ 
+    model_config = _CONFIG
+    driver_ref: str
+    constructor_ref: str
+    position: int | None = None
+    q1: _OptStr = Field(default=None, alias="Q1")
+    q2: _OptStr = Field(default=None, alias="Q2")
+    q3: _OptStr = Field(default=None, alias="Q3")
+ 
+    @model_validator(mode="before")
+    @classmethod
+    def _lift(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if isinstance(data.get("Driver"), dict):
+            out["driver_ref"] = data["Driver"].get("driverId")
+        if isinstance(data.get("Constructor"), dict):
+            out["constructor_ref"] = data["Constructor"].get("constructorId")
+        return out
+ 
+ 
+class _ResultsBlock(_CatalogModel):
+    """A race within a results response, exposing its round and result rows.
+ 
+    Pagination can split one race's results across pages, so the same round
+    may appear in multiple blocks; the orchestration flattens them by round.
+    """
+ 
+    table_key = "RaceTable"
+    record_key = "Races"
+    round: int
+ 
+ 
+class RaceResultsBlock(_ResultsBlock):
+    """/{season}/results.json -> race results, nested under 'Results'."""
+ 
+    results: list[RaceResultIn] = Field(default_factory=list, alias="Results")
+ 
+ 
+class SprintResultsBlock(_ResultsBlock):
+    """/{season}/{round}/sprint.json -> sprint results under 'SprintResults'."""
+ 
+    results: list[RaceResultIn] = Field(default_factory=list, alias="SprintResults")
+ 
+ 
+class QualiResultsBlock(_ResultsBlock):
+    """/{season}/qualifying.json -> rows under 'QualifyingResults'."""
+ 
+    results: list[QualiResultIn] = Field(default_factory=list, alias="QualifyingResults")

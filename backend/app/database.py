@@ -1,11 +1,13 @@
 from sqlalchemy import create_engine, text, MetaData
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from app.config import settings
 
 engine = create_engine(
     settings.database_url.replace("postgresql://", "postgresql+psycopg://"),
     pool_pre_ping=True,
 )
+
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 NAMING_CONVENTION = {
     "ix": "ix_%(column_0_label)s",
