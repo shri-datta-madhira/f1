@@ -15,6 +15,7 @@ control away.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 from sqlalchemy.dialects.postgresql import insert
@@ -29,6 +30,8 @@ from app.ingest.schemas import (
 )
 from app.models.event import Status
 from app.models.reference import Circuit, Constructor, Driver, Season
+
+log = logging.getLogger(__name__)
 
 
 def _upsert(
@@ -48,6 +51,18 @@ def _upsert(
     """
     if not rows:
         return 0
+
+    # Collapse any within-batch duplicates on the conflict key. Postgres
+    # rejects an ON CONFLICT statement that would touch the same row twice
+    # ("cannot affect row a second time"), and real data produces such
+    # duplicates — e.g. 1950s shared drives list one driver twice in a race,
+    # which collides on (session_id, driver_id). Last occurrence wins, the
+    # same result as applying the rows as separate sequential upserts.
+    if index_elements:
+        unique: dict[tuple, dict] = {}
+        for row in rows:
+            unique[tuple(row[column] for column in index_elements)] = row
+        rows = list(unique.values())
 
     statement = insert(model).values(rows)
     if update_columns:
@@ -118,28 +133,29 @@ def upsert_statuses(session: Session, statuses: Sequence[StatusIn]) -> int:
         update_columns=["label"],
     )
 
+
 # ---------------------------------------------------------------------------
 # Event layer: grand_prix + sessions (foreign keys into the reference tables)
 # ---------------------------------------------------------------------------
- 
+
 from collections.abc import Mapping  # noqa: E402
- 
+
 from app.ingest.schemas import RaceIn  # noqa: E402
 from app.models.event import GrandPrix  # noqa: E402
 from app.models.event import Session as SessionModel  # noqa: E402  (avoid orm Session clash)
- 
- 
+
+
 class IngestError(RuntimeError):
     """A precondition for ingestion was not met (e.g. missing reference data)."""
- 
- 
+
+
 def upsert_grand_prix(
     session: Session,
     races: Sequence[RaceIn],
     circuit_map: Mapping[str, int],
 ) -> int:
     """Upsert one grand_prix row per race, resolving circuit slug -> id.
- 
+
     ``circuit_map`` is ``{circuits.ergast_ref: circuits.id}``, loaded once by
     the caller. A slug missing from it means the reference layer has not been
     run (or is stale) — we fail fast rather than insert a dangling FK.
@@ -169,15 +185,15 @@ def upsert_grand_prix(
         index_elements=["season_year", "round"],
         update_columns=["circuit_id", "name", "race_date", "race_time"],
     )
- 
- 
+
+
 def upsert_sessions(
     session: Session,
     races: Sequence[RaceIn],
     grand_prix_id_map: Mapping[int, int],
 ) -> int:
     """Upsert every session for each race, resolving round -> grand_prix.id.
- 
+
     ``grand_prix_id_map`` is ``{round: grand_prix.id}`` for the season, read
     back by the caller AFTER the grand_prix rows are written (their ids are
     generated on insert). openf1_session_key is intentionally never written
@@ -204,4 +220,121 @@ def upsert_sessions(
         index_elements=["grand_prix_id", "type"],
         update_columns=["scheduled_start"],
     )
- 
+
+
+# ---------------------------------------------------------------------------
+# Results layer: race_results + quali_results (four FK resolutions each)
+# ---------------------------------------------------------------------------
+
+from app.ingest.schemas import QualiResultsBlock, RaceResultsBlock  # noqa: E402
+from app.models.event import QualiResults, RaceResults  # noqa: E402
+
+
+def _resolve(mapping: Mapping[str, int], key: str, kind: str) -> int:
+    value = mapping.get(key)
+    if value is None:
+        raise IngestError(f"{kind} {key!r} not found in the database; reference data may be stale")
+    return value
+
+
+def upsert_race_results(
+    session: Session,
+    blocks: Sequence[RaceResultsBlock],
+    session_id_map: Mapping[int, int],
+    driver_map: Mapping[str, int],
+    constructor_map: Mapping[str, int],
+    status_map: Mapping[str, int],
+) -> int:
+    """Upsert race (or sprint) results. Resolves session, driver, constructor,
+    and status-string -> id for every row, failing fast on any unknown key.
+
+    ``blocks`` may be RaceResultsBlock or SprintResultsBlock — both expose
+    ``round`` and a list of RaceResultIn — and ``session_id_map`` is
+    {round: session_id} for the matching session type.
+    """
+    rows = []
+    skipped = 0
+    for block in blocks:
+        session_id = session_id_map.get(block.round)
+        if session_id is None:
+            # Results exist for a round with no matching session row (Ergast's
+            # results coverage and its session-schedule coverage don't perfectly
+            # align in the early/mid-90s). Expected for old data — skip, don't fail.
+            skipped += 1
+            continue
+        for result in block.results:
+            rows.append(
+                {
+                    "session_id": session_id,
+                    "driver_id": _resolve(driver_map, result.driver_ref, "driver"),
+                    "constructor_id": _resolve(
+                        constructor_map, result.constructor_ref, "constructor"
+                    ),
+                    "status_id": _resolve(status_map, result.status, "status"),
+                    "grid": result.grid,
+                    "position": result.position,
+                    "points": result.points,
+                    "laps_completed": result.laps_completed,
+                    "fastest_lap_rank": result.fastest_lap_rank,
+                }
+            )
+    if skipped:
+        log.warning("race_results: skipped %d round(s) with no matching session", skipped)
+    return _upsert(
+        session,
+        RaceResults,
+        rows,
+        index_elements=["session_id", "driver_id"],
+        update_columns=[
+            "constructor_id",
+            "status_id",
+            "grid",
+            "position",
+            "points",
+            "laps_completed",
+            "fastest_lap_rank",
+        ],
+    )
+
+
+def upsert_quali_results(
+    session: Session,
+    blocks: Sequence[QualiResultsBlock],
+    session_id_map: Mapping[int, int],
+    driver_map: Mapping[str, int],
+    constructor_map: Mapping[str, int],
+) -> int:
+    """Upsert qualifying results, resolving session/driver/constructor ids."""
+    rows = []
+    skipped = 0
+    for block in blocks:
+        session_id = session_id_map.get(block.round)
+        if session_id is None:
+            # Qualifying results without a qualifying session row — Ergast has
+            # quali results back to ~1994 but session coverage is spottier for
+            # that era. Expected for old data; skip rather than fail.
+            skipped += 1
+            continue
+        for result in block.results:
+            rows.append(
+                {
+                    "session_id": session_id,
+                    "driver_id": _resolve(driver_map, result.driver_ref, "driver"),
+                    "constructor_id": _resolve(
+                        constructor_map, result.constructor_ref, "constructor"
+                    ),
+                    "position": result.position,
+                    "q1": result.q1,
+                    "q2": result.q2,
+                    "q3": result.q3,
+                }
+            )
+    if skipped:
+        log.warning("quali_results: skipped %d round(s) with no matching session", skipped)
+    return _upsert(
+        session,
+        QualiResults,
+        rows,
+        index_elements=["session_id", "driver_id"],
+        update_columns=["constructor_id", "position", "q1", "q2", "q3"],
+    )

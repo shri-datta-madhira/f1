@@ -264,3 +264,106 @@ class RaceIn(_CatalogModel):
             return None
         return datetime.combine(day, clock, tzinfo=timezone.utc)
  
+ # ---------------------------------------------------------------------------
+# Results layer: race_results + quali_results
+# ---------------------------------------------------------------------------
+ 
+from decimal import Decimal  # noqa: E402
+ 
+ 
+def _empty_to_none(value: Any) -> Any:
+    return None if value == "" else value
+ 
+ 
+_OptStr = Annotated[str | None, BeforeValidator(_empty_to_none)]
+ 
+ 
+class RaceResultIn(BaseModel):
+    """One driver's classification in a race or sprint (same shape for both).
+ 
+    Driver/Constructor slugs and the FastestLap rank are lifted out of their
+    nested objects; the status is kept as the raw long-form string (e.g.
+    "Finished", "+1 Lap") and mapped to statuses.id during upsert.
+    """
+ 
+    model_config = _CONFIG
+    driver_ref: str
+    constructor_ref: str
+    status: str
+    position: int | None = None
+    points: Decimal = Decimal(0)
+    grid: int | None = None
+    laps_completed: int | None = Field(default=None, alias="laps")
+    fastest_lap_rank: int | None = None
+ 
+    @model_validator(mode="before")
+    @classmethod
+    def _lift(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if isinstance(data.get("Driver"), dict):
+            out["driver_ref"] = data["Driver"].get("driverId")
+        if isinstance(data.get("Constructor"), dict):
+            out["constructor_ref"] = data["Constructor"].get("constructorId")
+        if isinstance(data.get("FastestLap"), dict):
+            out["fastest_lap_rank"] = data["FastestLap"].get("rank")
+        return out
+ 
+ 
+class QualiResultIn(BaseModel):
+    """One driver's qualifying classification with Q1/Q2/Q3 lap-time strings.
+ 
+    Q2/Q3 are absent for drivers eliminated earlier; absent or empty becomes
+    None. Times are stored as the raw "m:ss.sss" strings (1NF, three columns).
+    """
+ 
+    model_config = _CONFIG
+    driver_ref: str
+    constructor_ref: str
+    position: int | None = None
+    q1: _OptStr = Field(default=None, alias="Q1")
+    q2: _OptStr = Field(default=None, alias="Q2")
+    q3: _OptStr = Field(default=None, alias="Q3")
+ 
+    @model_validator(mode="before")
+    @classmethod
+    def _lift(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if isinstance(data.get("Driver"), dict):
+            out["driver_ref"] = data["Driver"].get("driverId")
+        if isinstance(data.get("Constructor"), dict):
+            out["constructor_ref"] = data["Constructor"].get("constructorId")
+        return out
+ 
+ 
+class _ResultsBlock(_CatalogModel):
+    """A race within a results response, exposing its round and result rows.
+ 
+    Pagination can split one race's results across pages, so the same round
+    may appear in multiple blocks; the orchestration flattens them by round.
+    """
+ 
+    table_key = "RaceTable"
+    record_key = "Races"
+    round: int
+ 
+ 
+class RaceResultsBlock(_ResultsBlock):
+    """/{season}/results.json -> race results, nested under 'Results'."""
+ 
+    results: list[RaceResultIn] = Field(default_factory=list, alias="Results")
+ 
+ 
+class SprintResultsBlock(_ResultsBlock):
+    """/{season}/{round}/sprint.json -> sprint results under 'SprintResults'."""
+ 
+    results: list[RaceResultIn] = Field(default_factory=list, alias="SprintResults")
+ 
+ 
+class QualiResultsBlock(_ResultsBlock):
+    """/{season}/qualifying.json -> rows under 'QualifyingResults'."""
+ 
+    results: list[QualiResultIn] = Field(default_factory=list, alias="QualifyingResults")

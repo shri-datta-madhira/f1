@@ -17,12 +17,14 @@ from __future__ import annotations
 import logging
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.clients.jolpica import JolpicaClient
 from app.ingest.schemas import RaceIn, parse_catalog
 from app.ingest.upsert import IngestError, upsert_grand_prix, upsert_sessions
-from app.models.event import GrandPrix
+from app.models.event import GrandPrix, SessionType
+from app.models.event import Session as F1Session
 from app.models.reference import Circuit, Season
 
 log = logging.getLogger(__name__)
@@ -40,6 +42,58 @@ def _grand_prix_id_map(session: Session, season_year: int) -> dict[int, int]:
         select(GrandPrix.round, GrandPrix.id).where(GrandPrix.season_year == season_year)
     ).all()
     return {round_: grand_prix_id for round_, grand_prix_id in rows}
+
+
+def get_or_create_qualifying_sessions(
+    session: Session, season_year: int, rounds: set[int]
+) -> dict[int, int]:
+    """Guarantee a ``qualifying`` session exists for each given round.
+
+    Session creation is owned here, in the event layer — not in the results
+    layer that calls this. The races feed only carries a Qualifying schedule
+    block from ~2006 onward, so for 1994-2005 no qualifying session was created
+    from the schedule even though qualifying RESULTS exist. This provisions the
+    missing sessions on demand (with a null scheduled_start, since the feed gave
+    no time) so those results have somewhere to attach.
+
+    Returns ``{round: qualifying_session_id}`` for the requested rounds.
+    """
+    if not rounds:
+        return {}
+
+    grand_prix_id_map = _grand_prix_id_map(session, season_year)
+    rows = [
+        {
+            "grand_prix_id": grand_prix_id_map[round_],
+            "type": SessionType.QUALIFYING,
+            "scheduled_start": None,  # schedule not provided for this era
+        }
+        for round_ in sorted(rounds)
+        if round_ in grand_prix_id_map
+    ]
+    if rows:
+        # ON CONFLICT DO NOTHING: a qualifying session created earlier (from a
+        # post-2006 schedule) is left exactly as it is, times intact.
+        statement = (
+            insert(F1Session)
+            .values(rows)
+            .on_conflict_do_nothing(index_elements=["grand_prix_id", "type"])
+        )
+        session.execute(statement)
+
+    return _session_id_map(session, season_year, SessionType.QUALIFYING)
+
+
+def _session_id_map(
+    session: Session, season_year: int, session_type: SessionType
+) -> dict[int, int]:
+    """{round: session_id} for one season and one session type."""
+    rows = session.execute(
+        select(GrandPrix.round, F1Session.id)
+        .join(F1Session, F1Session.grand_prix_id == GrandPrix.id)
+        .where(GrandPrix.season_year == season_year, F1Session.type == session_type)
+    ).all()
+    return {round_: session_id for round_, session_id in rows}
 
 
 def ingest_events(client: JolpicaClient, session: Session) -> dict[str, int]:
